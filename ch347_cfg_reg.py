@@ -469,6 +469,453 @@ class ProximaSPI:
         self.spi.close()
 
 
+
+# ============================================================
+# Calibration: proxima寄存器配置.docx V1.1 (2026-08-17)
+# LP equations: Proxima射频使用说明v11(1).pdf section 6.1.
+# No GPIO operations: external TX_EN/RX_EN/TX_RAMP MUST stay low.
+# ============================================================
+
+def _cal_check(dev, addr, expected, mask=0xFFFFFFFF):
+    actual = dev.read_reg32(addr)
+    if (actual & mask) != (expected & mask):
+        raise RuntimeError(
+            f"Calibration readback failed: addr=0x{addr:04X} "
+            f"expected=0x{expected:08X} actual=0x{actual:08X} mask=0x{mask:08X}"
+        )
+    return actual
+
+
+def _cal_set(dev, addr, high, low, value):
+    dev.set_bits(addr, high, low, value)
+    _cal_check(dev, addr, value << low, ((1 << (high-low+1))-1) << low)
+
+
+def _cal_poll(dev, addr, expected, mask, timeout_ms, label):
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        actual = dev.read_reg32(addr)
+        if (actual & mask) == (expected & mask):
+            return actual
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"{label} timeout ({timeout_ms} ms): addr=0x{addr:04X} "
+                f"actual=0x{actual:08X} expected=0x{expected:08X} mask=0x{mask:08X}"
+            )
+        time.sleep(0.001)
+
+
+def clear_cal_mem(dev):
+    # Explicitly clear all 64 CH slots and all 16 DC slots, then verify.
+    # Keep PLLIDLE/manual while initializing memories.
+    _cal_set(dev, 0x3004, 8, 4, 0x14)
+    for base, count, mask in ((0x3200, 64, 0x7FFFFFFF), (0x3100, 16, 0xFFFF)):
+        for index in range(count):
+            dev.write_reg32(base + index * 4, 0)
+        for index in range(count):
+            _cal_check(dev, base + index * 4, 0, mask)
+    dev.calibration_results = {}
+    print("Calibration memories cleared and verified")
+
+
+def _cal_failure_snapshot(dev, label):
+    """Read the failure scene BEFORE cleanup; never change calibration fields."""
+    print(f"CAL FAILURE SNAPSHOT BEGIN: {label}")
+    values = {}
+    for addr in (0x1020, 0x100C, 0x1028, 0x3004, 0x3030, 0x3080,
+                 0x3088, 0x3090, 0x3094, 0x3098, 0x309C,
+                 0x30A0, 0x30A4, 0x30A8, 0x30AC):
+        try:
+            value = dev.read_reg32(addr)
+            values[addr] = value
+            print(f"CAL SNAPSHOT 0x{addr:04X}=0x{value:08X}")
+        except Exception as error:
+            print(f"CAL SNAPSHOT 0x{addr:04X} READ FAILED: {error}")
+    if 0x3004 in values:
+        print(f"CAL FSM state=0x{(values[0x3004] >> 16) & 15:X}, manual={(values[0x3004] >> 8) & 1}")
+    if 0x3090 in values:
+        print(f"CAL AFC done={(values[0x3090] >> 25) & 1}, PLL lock={(values[0x3090] >> 24) & 1}")
+    if 0x3098 in values:
+        print(f"CAL fixed-data overrides SDM={(values[0x3098] >> 31) & 1}, DAC={(values[0x3098] >> 9) & 1} (both must be 0 during AFC2)")
+    if 0x3080 in values:
+        print(f"CAL loop manual={(values[0x3080] >> 22) & 1}, open-loop request={(values[0x3080] >> 23) & 1}")
+    if 0x3088 in values:
+        print(f"CAL count_time_code={(values[0x3088] >> 11) & 3}")
+    if 0x309C in values:
+        print(f"CAL kdacvco register-select={(values[0x309C] >> 25) & 1}, manualh={(values[0x309C] >> 24) & 1}")
+    # One further pair can reveal counters still being updated after the error.
+    for attempt in range(2):
+        try:
+            n1 = dev.read_reg32(0x30A0) & 0x1FFFFFF
+            n2 = dev.read_reg32(0x30A4) & 0x1FFFFFF
+            print(f"CAL COUNTERS repeat={attempt+1}: N1={n1}, N2={n2}, delta={n2-n1}")
+        except Exception as error:
+            print(f"CAL COUNTERS READ FAILED: {error}")
+            break
+    print("CAL FAILURE SNAPSHOT END")
+
+
+def calculate_afc_parameters(n1, n2, tx_data1, tx_data2, count_code):
+    # DOCX firmware formula; equivalent to PDF 6.2 at 32 MHz reference.
+    from fractions import Fraction
+    if not (0 <= count_code <= 3 and 0 <= n1 < (1 << 25) and 0 <= n2 < (1 << 25)):
+        raise RuntimeError("Invalid AFC2 counter/count-time data")
+    if not (0 <= tx_data1 < tx_data2 <= 511) or n2 <= n1:
+        raise RuntimeError(f"Invalid AFC2 result: N1={n1}, N2={n2}, TX1={tx_data1}, TX2={tx_data2}")
+    kdac = Fraction(4 * 15625 * (n2-n1), 16 * (tx_data2-tx_data1) * (1 << count_code))
+    # afc_a=128, afc_b=384, tref=4, exactly as in the DOCX.
+    gain = int(Fraction(16384 * 1000000, 384-128) / kdac)
+    offset = int(256 - Fraction(500000 + 1000000 * 128 // (384-128), 1) / kdac)
+    if not (1 <= gain <= 0x7FFF and -256 <= offset <= 255):
+        raise RuntimeError(f"AFC2 result out of range: gain={gain}, signed_offset={offset}, Kdacvco={float(kdac)}")
+    return gain, offset & 0x1FF, offset, float(kdac)
+
+
+def calibrate_afc(dev, channel, timeout_ms=1000):
+    print(f"AFC1/AFC2 START: {2400+channel} MHz, channel offset={channel}")
+    # Fixed CW data must be disabled while hardware applies AFC2 test data.
+    _cal_set(dev, 0x3098, 31, 31, 0)
+    _cal_set(dev, 0x3098, 9, 9, 0)
+    _cal_set(dev, 0x309C, 25, 25, 0)
+    _cal_set(dev, 0x3030, 14, 14, 0)
+    _cal_set(dev, 0x3030, 12, 11, 0)
+    _cal_set(dev, 0x3030, 3, 0, 0)
+    # JXX: AI code
+    _cal_set(dev, 0x1028, 6, 0, channel)
+    # # JXX: add sw_freq_hop
+    # _cal_set(dev, 0x3030, 10, 4, channel)
+    # _cal_set(dev, 0x3030, 11, 11, 1)
+
+
+    _cal_set(dev, 0x3088, 12, 11, 0)
+    _cal_set(dev, 0x3004, 8, 4, 0x14)  # PLLIDLE/manual
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    #_cal_set(dev, 0x3004, 8, 8, 0)
+    time.sleep(0.001)  # >100 ns; host timing is deliberately conservative
+
+    comm_1_va = dev.read_reg32(0x3004)
+    bt_fsm_state = (comm_1_va & (0xf << 16)) >> 16
+    int_status = (comm_1_va & (0x7 << 13)) >> 13
+    rftop_sx4_va = dev.read_reg32(0x3090)
+    ad_sx_afc_finish = (rftop_sx4_va >> 25) & 0x01
+    print(f"-JXX: PLLIDLE, FSM = 0x{bt_fsm_state : 08X}, INT = 0x{int_status : 04X}, ad_sx_afc_finish = {ad_sx_afc_finish}")
+
+    _cal_set(dev, 0x3004, 8, 4, 0x1B)  # RESET_AFC/manual
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    #_cal_set(dev, 0x3004, 8, 8, 0)
+    time.sleep(0.001)  # >1000 ns
+
+    ## JXX
+    comm_1_va = dev.read_reg32(0x3004)
+    bt_fsm_state = (comm_1_va & (0xf << 16)) >> 16
+    int_status = (comm_1_va & (0x7 << 13)) >> 13
+    rftop_sx4_va = dev.read_reg32(0x3090)
+    ad_sx_afc_finish = (rftop_sx4_va >> 25) & 0x01
+    print(f"-JXX: Reset AFC, FSM = 0x{bt_fsm_state : 08X}, INT = 0x{int_status : 04X}, ad_sx_afc_finish = {ad_sx_afc_finish}, rftop_sx4_va = {rftop_sx4_va}")
+
+    _cal_poll(dev, 0x3090, 0, 0x02000000, timeout_ms, "AFC1 reset/done-clear") #JXX
+
+    _cal_set(dev, 0x3004, 8, 4, 0x12)  # PLLAFC/manual
+
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    _cal_set(dev, 0x3004, 8, 8, 0)
+    # DOCX comm_1[13] is a typo: regmap says bit13 is constant zero.
+    status = _cal_poll(dev, 0x3090, 0x02000000, 0x02000000, timeout_ms, "AFC1 finish") #JXX
+
+    ## JXX
+    comm_1_va = dev.read_reg32(0x3004)
+    bt_fsm_state = (comm_1_va & (0xf << 16)) >> 16
+    int_status = (comm_1_va & (0x7 << 13)) >> 13
+    rftop_sx4_va = dev.read_reg32(0x3090)
+    ad_sx_afc_finish = (rftop_sx4_va >> 25) & 0x01
+    print(f"-JXX: Set AFC, FSM = 0x{bt_fsm_state : 08X}, INT = 0x{int_status : 04X}, ad_sx_afc_finish = {ad_sx_afc_finish}")
+
+    vco_cap = (status >> 16) & 0x7F
+    time.sleep(0.002)  # >5000 ns
+
+    # LP constants calculated with 32 MHz PLL reference, fmin/max= -/+500 kHz,
+    # a1=128<<6, b1=384<<6. Formulas produce OFFSET=0x180000, COEFF=0x100000.
+    _cal_set(dev, 0x30A8, 20, 0, 0x180000) 
+    _cal_set(dev, 0x30AC, 21, 0, 0x100000) 
+    before_counts = (dev.read_reg32(0x30A0) & 0x1FFFFFF,
+                     dev.read_reg32(0x30A4) & 0x1FFFFFF)
+
+    print(f"-JXX before_counts = {before_counts}")
+    time.sleep(7) 
+    # ## JXX
+    # _cal_set(dev, 0x3004, 8, 4, 0x14)  # PLLIDLE/manual
+    # time.sleep(0.001)  # >100 ns; host timing is deliberately conservative
+    # _cal_set(dev, 0x3004, 8, 4, 0x1B)  # RESET_AFC/manual
+    # time.sleep(0.001)  # >1000 ns
+
+    dev.set_bits(0x3030, 0, 0, 1)  # start AFC2; do not readback-check a trigger
+    time.sleep(0.001)
+
+    # ## JXX
+    # comm_1_va = dev.read_reg32(0x3004)
+    # bt_fsm_state = (comm_1_va & (0xf << 16)) >> 16
+    # int_status = (comm_1_va & (0x7 << 13)) >> 13
+    # rftop_sx4_va = dev.read_reg32(0x3090)
+    # ad_sx_afc_finish = (rftop_sx4_va >> 25) & 0x01
+    # print(f"-JXX: Start AFC2, FSM = 0x{bt_fsm_state : 08X}, INT = 0x{int_status : 04X}, ad_sx_afc_finish = {ad_sx_afc_finish}")
+
+    # poll_cnt = 0
+    # while True:
+    #         poll_cnt += 1 
+    #         comm_1_va = dev.read_reg32(0x3004)
+    #         int_status = (comm_1_va & (0x7 << 13)) >> 13
+    #         ad_dx_afc_finish = int_status >> 1
+    #         bt_fsm_state = comm_1_va & (0xf << 16) >> 16
+    #         if ad_dx_afc_finish:
+    #             print(f"-JXX: Start AFC2 - ad_dx_afc_finish is 1, int_status = {int_status}, bt_fsm_state = 0x{bt_fsm_state: 04x}, poll_cnt = {poll_cnt}")
+    #             break
+    #         pass
+
+    # comm = dev.read_reg32(0x3004)
+    # state = (comm >> 16) & 0xF
+    # print(f"-JXX: after IDle state = 0x{state:04x}")
+    # while True:
+    #     pass
+
+
+    
+    # comm_1_va = dev.read_reg32(0x3004)
+    # print(f"-JXX: before release manual FSM, 0x3004 = 0x{comm_1_va: 08X}")
+    # while True:
+    #     pass
+
+    # comm_1_va = dev.read_reg32(0x3004)
+    # bt_fsm_state = (comm_1_va & (0xf << 16)) >> 16
+    # int_status = (comm_1_va & (0x7 << 13)) >> 13
+    # rftop_sx4_va = dev.read_reg32(0x3090)
+    # ad_sx_afc_finish = (rftop_sx4_va >> 25) & 0x01
+    # print(f"-JXX: before release manual FSM, FSM = 0x{bt_fsm_state : 08X}, INT = 0x{int_status : 04X}, ad_sx_afc_finish = {ad_sx_afc_finish}, comm_1_va = 0x{comm_1_va:08X}")
+
+
+    ## JXX: AI Code
+    _cal_set(dev, 0x3004, 8, 4, 0x02)  # release manual FSM, as DOCX specifies
+
+
+    ## JXX:add
+    #_cal_set(dev, 0x3004, 8, 4, bt_fsm_state)  # release manual FSM, as DOCX specifies
+
+
+
+    # ## JXX
+    # comm_1_va = dev.read_reg32(0x3004)
+    # bt_fsm_state = (comm_1_va & (0xf << 16)) >> 16
+    # int_status = (comm_1_va & (0x7 << 13)) >> 13
+    # rftop_sx4_va = dev.read_reg32(0x3090)
+    # ad_sx_afc_finish = (rftop_sx4_va >> 25) & 0x01
+    # print(f"-JXX: release manual FSM, FSM = 0x{bt_fsm_state : 08X}, INT = 0x{int_status : 04X}, ad_sx_afc_finish = {ad_sx_afc_finish}, comm_1_va = 0x{comm_1_va:08X}")
+
+    # cnt = 0
+    # while True:
+    #     cnt += 1
+    #     comm_1_va = dev.read_reg32(0x3004)
+    #     int_status = (comm_1_va & (0x7 << 13)) >> 13
+    #     ad_dx_afc_finish = (int_status >> 1) & 0x01
+    #     if ad_dx_afc_finish:
+    #         print(f"-JXX: release - ad_dx_afc_finish is 1, int_status = {int_status}, comm_1_va = 0x{comm_1_va:08X}, cnt = {cnt}")
+    #         break
+    #     elif cnt > 1000:
+    #         print(f"-JXX: afc finish timeout!!! comm_1_va = 0x{comm_1_va:08X}")
+    #         break
+
+    # while True:
+    #     pass
+
+
+    # ##JXX
+    # start_time = time.time()
+    # while time.time() - start_time < 10:
+    #     bt_fsm_state = (dev.read_reg32(0x3004) & (0xf << 16)) >> 16
+    #     if bt_fsm_state == 0x0c:
+    #         print("--JXX: ST_PLLAFC2")
+    #         break
+    # else:
+    #     print("--JXX: Timeout get PLLAFC2!!!")
+    #     raise ValueError(f"--JXX bt_fsm_state = {bt_fsm_state}")
+
+
+    # for i in range(50):
+    #     bt_fsm_state = (dev.read_reg32(0x3004) & (0xf << 16)) >> 16
+    #     int_status = (dev.read_reg32(0x3004) & (0x7 << 13)) >> 13
+    #     print(f"bt_fsm_state[{i}] = {bt_fsm_state}")
+    #     print(f"int_status[{i}] = {int_status}")
+    #     print(f"va = 0x{dev.read_reg32(0x3004) : 08X}")
+    #     time.sleep(1)
+
+    # Do not accept AFC1's stale DONE bit. Require automatic FSM to leave
+    # PLLAFC/PLLAFC2/reset and return to a quiescent state as well as DONE.
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    fresh_completion = False
+    while True:
+        comm = dev.read_reg32(0x3004)
+        status = dev.read_reg32(0x3090)
+        state = (comm >> 16) & 0xF
+        fresh_completion |= not bool(status & 0x02000000) or state == 0xC
+        if status & 0x02000000 and state in (0, 4):
+            after_counts = (dev.read_reg32(0x30A0) & 0x1FFFFFF,
+                            dev.read_reg32(0x30A4) & 0x1FFFFFF)
+            if fresh_completion or after_counts != before_counts:
+                break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"AFC2 fresh-finish timeout ({timeout_ms} ms): comm_1=0x{comm:08X}, rftop_sx4=0x{status:08X}; require new DONE/busy or changed counters; identical counters with a missed busy pulse need waveform verification")
+        time.sleep(0.001)
+    n1 = dev.read_reg32(0x30A0) & 0x1FFFFFF
+    n2 = dev.read_reg32(0x30A4) & 0x1FFFFFF
+    test_data = dev.read_reg32(0x3094)
+    print(f"-JXX after_counts = {after_counts}, n1 = {n1}, n2 = {n2}, test_data = {test_data}")
+    time.sleep(7) 
+    vco_cap = (status >> 16) & 0x7F
+    tx = dev.read_reg32(0x3094)
+    count_code = (dev.read_reg32(0x3088) >> 11) & 3
+    print(f"AFC2 MEASUREMENT: channel={channel}, MHz={2400+channel}, "
+          f"before_N1={before_counts[0]}, before_N2={before_counts[1]}, "
+          f"N1={n1}, N2={n2}, delta_N={n2-n1}, "
+          f"TX1={tx & 0x1FF}, TX2={(tx >> 16) & 0x1FF}, "
+          f"count_code={count_code}, fresh_busy_or_done_clear={fresh_completion}, "
+          f"FSM=0x{state:X}, sx4=0x{status:08X}")
+    gain, offset, signed_offset, kdac = calculate_afc_parameters(n1, n2, tx & 0x1FF, (tx >> 16) & 0x1FF, count_code)
+    word = (vco_cap << 24) | (offset << 15) | gain
+    addr = 0x3200 + (channel // 2) * 4
+    _cal_set(dev, 0x3004, 8, 4, 0x14)
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    _cal_set(dev, 0x3004, 8, 8, 0)
+    _cal_set(dev, 0x3030, 0, 0, 0)
+    dev.write_reg32(addr, word)
+    _cal_check(dev, addr, word, 0x7FFFFFFF)
+    if not hasattr(dev, 'calibration_results'):
+        dev.calibration_results = {}
+    dev.calibration_results[channel] = dict(n1=n1, n2=n2, vco_cap=vco_cap, gain=gain, offset=signed_offset, word=word)
+    print(f"AFC1/AFC2 PASS: {2400+channel} MHz N1={n1} N2={n2} Kdacvco={kdac:.6f} offset={signed_offset} gain=0x{gain:04X} CH_MEM[0x{addr:04X}]=0x{word:08X}")
+
+
+
+def calibrate_afc_temp_version(dev, channel, timeout_ms=1000):
+    print(f"AFC1/AFC2 START: {2400+channel} MHz, channel offset={channel}")
+    # Fixed CW data must be disabled while hardware applies AFC2 test data.
+    _cal_set(dev, 0x3098, 31, 31, 0)
+    _cal_set(dev, 0x3098, 9, 9, 0)
+    _cal_set(dev, 0x309C, 25, 25, 0)
+    _cal_set(dev, 0x3030, 14, 14, 0)
+    _cal_set(dev, 0x3030, 12, 11, 0)
+    _cal_set(dev, 0x3030, 3, 0, 0)
+    _cal_set(dev, 0x1028, 6, 0, channel)
+
+
+    _cal_set(dev, 0x3088, 12, 11, 0)
+    _cal_set(dev, 0x3004, 8, 4, 0x14)  # PLLIDLE/manual
+    time.sleep(0.001)  # >100 ns; host timing is deliberately conservative
+
+    comm_1_va = dev.read_reg32(0x3004)
+    bt_fsm_state = (comm_1_va & (0xf << 16)) >> 16
+    int_status = (comm_1_va & (0x7 << 13)) >> 13
+    rftop_sx4_va = dev.read_reg32(0x3090)
+    ad_sx_afc_finish = (rftop_sx4_va >> 25) & 0x01
+    print(f"-JXX: PLLIDLE, FSM = 0x{bt_fsm_state : 08X}, INT = 0x{int_status : 04X}, ad_sx_afc_finish = {ad_sx_afc_finish}")
+
+    _cal_set(dev, 0x3004, 8, 4, 0x1B)  # RESET_AFC/manual
+    time.sleep(0.001)  # >1000 ns
+
+    _cal_poll(dev, 0x3090, 0, 0x02000000, timeout_ms, "AFC1 reset/done-clear") #JXX
+
+    _cal_set(dev, 0x3004, 8, 4, 0x12)  # PLLAFC/manual
+
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    _cal_set(dev, 0x3004, 8, 8, 0)
+    # DOCX comm_1[13] is a typo: regmap says bit13 is constant zero.
+    status = _cal_poll(dev, 0x3090, 0x02000000, 0x02000000, timeout_ms, "AFC1 finish") #JXX
+
+
+    vco_cap = (status >> 16) & 0x7F
+    time.sleep(0.002)  # >5000 ns
+
+    # LP constants calculated with 32 MHz PLL reference, fmin/max= -/+500 kHz,
+    # a1=128<<6, b1=384<<6. Formulas produce OFFSET=0x180000, COEFF=0x100000.
+    _cal_set(dev, 0x30A8, 20, 0, 0x180000) 
+    _cal_set(dev, 0x30AC, 21, 0, 0x100000) 
+    before_counts = (dev.read_reg32(0x30A0) & 0x1FFFFFF,
+                     dev.read_reg32(0x30A4) & 0x1FFFFFF)
+
+    dev.set_bits(0x3030, 0, 0, 1)  # start AFC2; do not readback-check a trigger
+    time.sleep(0.001)
+
+    _cal_set(dev, 0x3004, 8, 4, 0x02)  # release manual FSM, as DOCX specifies
+
+    # Do not accept AFC1's stale DONE bit. Require automatic FSM to leave
+    # PLLAFC/PLLAFC2/reset and return to a quiescent state as well as DONE.
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    fresh_completion = False
+    while True:
+        comm = dev.read_reg32(0x3004)
+        status = dev.read_reg32(0x3090)
+        state = (comm >> 16) & 0xF
+        fresh_completion |= not bool(status & 0x02000000) or state == 0xC
+        if status & 0x02000000 and state in (0, 4):
+            after_counts = (dev.read_reg32(0x30A0) & 0x1FFFFFF,
+                            dev.read_reg32(0x30A4) & 0x1FFFFFF)
+            if fresh_completion or after_counts != before_counts:
+                break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"AFC2 fresh-finish timeout ({timeout_ms} ms): comm_1=0x{comm:08X}, rftop_sx4=0x{status:08X}; require new DONE/busy or changed counters; identical counters with a missed busy pulse need waveform verification")
+        time.sleep(0.001)
+    n1 = dev.read_reg32(0x30A0) & 0x1FFFFFF
+    n2 = dev.read_reg32(0x30A4) & 0x1FFFFFF
+    
+    vco_cap = (status >> 16) & 0x7F
+    tx = dev.read_reg32(0x3094)
+    count_code = (dev.read_reg32(0x3088) >> 11) & 3
+    print(f"AFC2 MEASUREMENT: channel={channel}, MHz={2400+channel}, "
+          f"before_N1={before_counts[0]}, before_N2={before_counts[1]}, "
+          f"N1={n1}, N2={n2}, delta_N={n2-n1}, "
+          f"TX1={tx & 0x1FF}, TX2={(tx >> 16) & 0x1FF}, "
+          f"count_code={count_code}, fresh_busy_or_done_clear={fresh_completion}, "
+          f"FSM=0x{state:X}, sx4=0x{status:08X}")
+    gain, offset, signed_offset, kdac = calculate_afc_parameters(n1, n2, tx & 0x1FF, (tx >> 16) & 0x1FF, count_code)
+    word = (vco_cap << 24) | (offset << 15) | gain
+    addr = 0x3200 + (channel // 2) * 4
+    _cal_set(dev, 0x3004, 8, 4, 0x14)
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    _cal_set(dev, 0x3004, 8, 8, 0)
+    _cal_set(dev, 0x3030, 0, 0, 0)
+    dev.write_reg32(addr, word)
+    _cal_check(dev, addr, word, 0x7FFFFFFF)
+    if not hasattr(dev, 'calibration_results'):
+        dev.calibration_results = {}
+    dev.calibration_results[channel] = dict(n1=n1, n2=n2, vco_cap=vco_cap, gain=gain, offset=signed_offset, word=word)
+    print(f"AFC1/AFC2 PASS: {2400+channel} MHz N1={n1} N2={n2} Kdacvco={kdac:.6f} offset={signed_offset} gain=0x{gain:04X} CH_MEM[0x{addr:04X}]=0x{word:08X}")
+
+
+def calibrate_dcoc(dev, timeout_ms=1000):
+    print("RX hardware DCOC START (16 gain combinations)")
+    # Keep this DOCX flow's bit12=0 despite its I/Q-simultaneous comment:
+    # the regmap describes bit12=0 as separate calibration. No guessed inversion.
+    _cal_set(dev, 0x3004, 8, 4, 0x14)
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    _cal_set(dev, 0x3004, 8, 8, 0)
+    _cal_set(dev, 0x3060, 7, 6, 2)  # IF selector=2, per DOCX DCOC setup
+    _cal_set(dev, 0x3068, 7, 6, 1)
+    _cal_set(dev, 0x3068, 12, 12, 0)
+    _cal_set(dev, 0x3068, 1, 1, 1)
+    _cal_set(dev, 0x3004, 8, 4, 0x17)
+    # JXX:  clear comm1.rg_rf_fsm_manual
+    _cal_set(dev, 0x3004, 8, 8, 0)
+    _cal_set(dev, 0x3000, 1, 1, 1)
+    _cal_poll(dev, 0x3068, 0, 1 << 18, timeout_ms, "DCOC reset/done-clear")
+    _cal_set(dev, 0x3000, 1, 1, 0)
+    _cal_poll(dev, 0x3068, 1 << 18, 1 << 18, timeout_ms, "DCOC finish")
+    # DOCX says hardware stores the 16 I/Q pairs; read all for diagnostics.
+    for index in range(16):
+        word = dev.read_reg32(0x3100 + index * 4) & 0xFFFF
+        print(f"DC_MEM[{index}] I=0x{word >> 8:02X} Q=0x{word & 255:02X}")
+    _cal_set(dev, 0x3068, 7, 7, 1)
+    _cal_set(dev, 0x3004, 8, 4, 0x14)
+    _cal_set(dev, 0x3004, 8, 8, 0)
+    print("RX hardware DCOC PASS")
+
+
 # ============================================================
 # Command file
 # ============================================================
@@ -530,6 +977,29 @@ def load_commands(command_path) -> list:
             operation = fields[0].lower()
 
             try:
+                if operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc"):
+                    if operation == "clear_cal_mem":
+                        if len(fields) != 1:
+                            raise ValueError("clear_cal_mem takes no arguments")
+                        args = ()
+                    elif operation == "calibrate_afc":
+                        if len(fields) not in (2, 3):
+                            raise ValueError("calibrate_afc <channel offset 2,4,...,80> [timeout_ms]")
+                        channel = _parse_integer(fields[1], "channel")
+                        timeout = _parse_integer(fields[2], "timeout_ms") if len(fields) == 3 else 1000
+                        if channel not in range(2, 81, 2) or not 1 <= timeout <= 60000:
+                            raise ValueError("channel must be even 2..80; timeout_ms must be 1..60000")
+                        args = (channel, timeout)
+                    else:
+                        if len(fields) not in (1, 2):
+                            raise ValueError("calibrate_dcoc [timeout_ms]")
+                        timeout = _parse_integer(fields[1], "timeout_ms") if len(fields) == 2 else 1000
+                        if not 1 <= timeout <= 60000:
+                            raise ValueError("timeout_ms must be 1..60000")
+                        args = (timeout,)
+                    commands.append(RegisterCommand(line_number, operation, args))
+                    continue
+
                 if operation == "check":
                     if len(fields) not in (3, 4, 5):
                         raise ValueError(
@@ -621,7 +1091,7 @@ def load_commands(command_path) -> list:
                 ):
                     raise ValueError(
                         f"unknown operation {fields[0]!r}; "
-                        "expected r1-r4, w1-w4, check, setbits or delay"
+                        "expected r1-r4, w1-w4, check, setbits, delay, clear_cal_mem, calibrate_afc or calibrate_dcoc"
                     )
 
                 width = int(operation[1]) * 8
@@ -673,6 +1143,22 @@ def execute_commands(dev, commands) -> None:
             milliseconds = command.arguments[0]
             print(f"DELAY   {milliseconds} ms")
             time.sleep(milliseconds / 1000.0)
+        elif command.operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc"):
+            try:
+                {"clear_cal_mem": clear_cal_mem, "calibrate_afc": calibrate_afc,
+                 "calibrate_dcoc": calibrate_dcoc}[command.operation](dev, *command.arguments)
+            except RuntimeError:
+                _cal_failure_snapshot(dev, f"line={command.line_number} command={command.operation} args={command.arguments}")
+                # Stop the sequence on failure. External enables must remain low.
+                # Best effort: remove calibration triggers and hold PLLIDLE.
+                try:
+                    dev.set_bits(0x3030, 3, 0, 0)
+                    dev.set_bits(0x3004, 8, 4, 0x14)
+                    # JXX:  clear comm1.rg_rf_fsm_manual
+                    _cal_set(dev, 0x3004, 8, 8, 0)
+                except Exception as cleanup_error:
+                    print(f"Calibration cleanup failed: {cleanup_error}")
+                raise
         elif command.operation == "check":
             addr, expected, width, mask = command.arguments
             actual = dev.read_reg(addr, width)
