@@ -1,5 +1,20 @@
+""" Usage examples (run from this script's directory):
+   python ch347_cfg_reg.py                         # Run the configured channel once.
+   python ch347_cfg_reg.py --retry 5               # Single channel, up to 5 total attempts.
+   python ch347_cfg_reg.py --exc_interval 1 --retry 5
+       Sweep channels 2, 4, ..., 80; wait 1 second between successful rounds.
+   python ch347_cfg_reg.py --manual_interval --retry 5
+       Sweep channels; press Enter to advance after each successful round.
+   python ch347_cfg_reg.py custom_commands.txt --retry 5
+ --retry N includes the first attempt (N must be >= 1). Default: one attempt.
+ Each retry immediately reloads and replays the entire configuration for the
+ same channel, reopening CH347. Advance only on success; stop on exhaustion:
+   TEST FAILED: All Retry Failed.
+"""
+
 import ctypes
 import argparse
+import math
 import re
 import shlex
 import time
@@ -1196,9 +1211,50 @@ def protocol_self_test() -> None:
     )
 
 
+def _execution_interval(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("interval must be a finite, nonnegative number of seconds") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError("interval must be a finite, nonnegative number of seconds")
+    return seconds
+
+
+def _retry_attempts(value: str) -> int:
+    try:
+        attempts = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("retry must be an integer >= 1 (total attempts)") from exc
+    if attempts < 1:
+        raise argparse.ArgumentTypeError("retry must be an integer >= 1 (total attempts)")
+    return attempts
+
+
+def commands_for_channel(commands, channel: int) -> list:
+    """Override the channel field in every w4 0x1028, without changing the file."""
+    if channel not in range(2, 81, 2):
+        raise ValueError("channel must be even 2..80")
+    result = []
+    found = False
+    for command in commands:
+        if command.operation == "w4" and command.arguments[0] == 0x1028:
+            addr, value, width = command.arguments
+            # Channel is 0x1028[6:0]; preserve all other register fields.
+            command = command._replace(arguments=(addr, (value & ~0x7F) | channel, width))
+            found = True
+        result.append(command)
+    if not found:
+        raise ValueError("channel sweep requires a w4 0x1028 command in the command file")
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Execute Proxima SPI register commands"
+        description="Execute Proxima SPI register commands",
+        epilog="Without an interval option, execute the command file once unchanged. "
+               "Either interval option sweeps channels 2, 4, ..., 80 once (40 rounds). "
+               "Every round reloads and executes the entire command file."
     )
     parser.add_argument(
         "command_file",
@@ -1207,27 +1263,77 @@ def main() -> None:
         default=Path(__file__).resolve().parent / "cfg_reg_list.txt",
         help="command file (default: cfg_reg_list.txt beside this script)"
     )
+    parser.add_argument(
+        "--retry", type=_retry_attempts, metavar="N",
+        help="maximum total attempts per channel, including the first (default: 1); "
+             "on TEST FAILED, immediately reload and replay the full configuration"
+    )
+    interval = parser.add_mutually_exclusive_group()
+    interval.add_argument(
+        "--exc_interval", type=_execution_interval, metavar="SECONDS",
+        help="sweep channels, waiting SECONDS after each round before the next (0 allowed)"
+    )
+    interval.add_argument(
+        "--manual_interval", action="store_true",
+        help="sweep channels, pressing Enter after each round to configure the next channel"
+    )
     args = parser.parse_args()
 
     protocol_self_test()
-    commands = load_commands(args.command_file)
-    print(
-        f"Loaded {len(commands)} command(s) from "
-        f"{args.command_file}"
-    )
-    print()
-
-    dev = ProximaSPI()
-
+    sweep = args.exc_interval is not None or args.manual_interval
+    channels = list(range(2, 81, 2)) if sweep else [None]
     try:
-        execute_commands(dev, commands)
-        if any(command.operation == "check" for command in commands):
-            print("TEST PASSED: all register checks passed")
+        for index, channel in enumerate(channels):
+            if sweep:
+                print(f"=== Round {index + 1}/{len(channels)}: channel {channel} ===")
+            for attempt in range(1, (args.retry or 1) + 1):
+                commands = load_commands(args.command_file)
+                if sweep:
+                    commands = commands_for_channel(commands, channel)
+                if args.retry is not None:
+                    target = f"channel {channel}" if sweep else "configured channel"
+                    print(f"Attempt {attempt}/{args.retry}: {target}")
+                print(f"Loaded {len(commands)} command(s) from {args.command_file}")
+                print()
+
+                try:
+                    dev = ProximaSPI()
+                    try:
+                        execute_commands(dev, commands)
+                        if any(command.operation == "check" for command in commands):
+                            print("TEST PASSED: all register checks passed")
+                    finally:
+                        dev.close()
+                except RuntimeError as exc:
+                    if args.retry is None:
+                        raise
+                    print(f"TEST FAILED: {exc}" if not str(exc).startswith("TEST FAILED:") else str(exc))
+                    if attempt == args.retry:
+                        raise RuntimeError("TEST FAILED: All Retry Failed.") from exc
+                    print(f"Retrying {target} from the first command...")
+                else:
+                    break
+
+            if sweep:
+                print(f"Round {index + 1}/{len(channels)} completed: channel {channel}")
+            if index + 1 < len(channels):
+                next_channel = channels[index + 1]
+                if args.manual_interval:
+                    input(f"Press Enter to configure channel {next_channel} (Ctrl+C to stop): ")
+                else:
+                    print(f"Waiting {args.exc_interval:g} second(s) before channel {next_channel}...")
+                    time.sleep(args.exc_interval)
+        if sweep:
+            print("Channel sweep completed: 40 rounds (channels 2..80, step 2)")
     except RuntimeError as exc:
         print(f"TEST FAILED: {exc}" if not str(exc).startswith("TEST FAILED:") else str(exc))
         raise SystemExit(1) from exc
-    finally:
-        dev.close()
+    except (OSError, ValueError, EOFError) as exc:
+        print(f"Execution stopped: {exc}")
+        raise SystemExit(1) from exc
+    except KeyboardInterrupt:
+        print("\nExecution interrupted by user")
+        raise SystemExit(130) from None
 
 
 if __name__ == "__main__":

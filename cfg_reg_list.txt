@@ -8,9 +8,11 @@ delay 10
 r4 0x1020
 
 r4 0x100C
-#trim VCORE and VDIG and xtal
-#w4 0x100C 0x8504F17 
-w4 0x100C 0x85e8F17
+#trim VCORE(MAX) and VDIG and xtal
+w4 0x100C 0x85E8F1F
+#trim VCORE(Standard) and VDIG and xtal
+#w4 0x100C 0x85E8F17
+
 delay 10
 r4 0x100C
 
@@ -31,7 +33,7 @@ setbits 0x1010 [16] 1
 
 # channel cfg  
 #w4 0x1028 0x0
-w4 0x1028 32
+w4 0x1028 40
 # channel cfg alt
 # setbits 0x3030 [10:4] 0
 # setbits 0x3030 [11] 1
@@ -61,7 +63,9 @@ w4 0x308c 0x1187C6
 w4 0x1018 0x8001F400
 
 # rftop_pa: PA force max gain
-w4 0x3074 0x21FFC6
+w4 0x3074 0x21FFCE
+
+# rftop_pa: PA force max gain
 #w4 0x3074 0x2100c0
 
 
