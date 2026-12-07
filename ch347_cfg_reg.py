@@ -37,6 +37,8 @@ from typing import NamedTuple
 # ============================================================
 
 DEV_INDEX = 0
+TIMEOUT_VAL = 2000
+DEBUG_LOG_FALG = 1
 
 # CH347 CS selection:
 # 0x80 -> enable CS1
@@ -369,28 +371,32 @@ class ProximaSPI:
             width=width
         )
 
-        print(
-            f"WRITE{width:<2} addr=0x{addr:04X} "
-            f"data=0x{value:0{width // 4}X}"
-        )
+        if DEBUG_LOG_FALG:
+            print(
+                f"WRITE{width:<2} addr=0x{addr:04X} "
+                f"data=0x{value:0{width // 4}X}"
+            )
 
-        print(
-            "  TX:",
-            tx.hex(" ")
-        )
+            print(
+                "  TX:",
+                tx.hex(" ")
+            )
+
 
         rx = self.spi.transfer(tx)
 
-        print(
-            "  RX:",
-            rx.hex(" ")
-        )
+        if DEBUG_LOG_FALG:
+            print(
+                "  RX:",
+                rx.hex(" ")
+            )
 
         old_value = parse_rx_data(rx) & max_value
 
-        print(
-            f"  OLD = 0x{old_value:0{width // 4}X}"
-        )
+        if DEBUG_LOG_FALG:
+            print(
+                f"  OLD = 0x{old_value:0{width // 4}X}"
+            )
 
         return old_value
 
@@ -412,27 +418,30 @@ class ProximaSPI:
             width=width
         )
 
-        print(
-            f"READ{width:<3} addr=0x{addr:04X}"
-        )
+        if DEBUG_LOG_FALG:
+            print(
+                f"READ{width:<3} addr=0x{addr:04X}"
+            )
 
-        print(
-            "  TX:",
-            tx.hex(" ")
-        )
+            print(
+                "  TX:",
+                tx.hex(" ")
+            )
 
         rx = self.spi.transfer(tx)
 
-        print(
-            "  RX:",
-            rx.hex(" ")
-        )
+        if DEBUG_LOG_FALG:
+            print(
+                "  RX:",
+                rx.hex(" ")
+            )
 
         value = parse_rx_data(rx) & ((1 << width) - 1)
 
-        print(
-            f"  DATA = 0x{value:0{width // 4}X}"
-        )
+        if DEBUG_LOG_FALG:
+            print(
+                f"  DATA = 0x{value:0{width // 4}X}"
+            )
 
         return value
 
@@ -584,6 +593,109 @@ def calculate_afc_parameters(n1, n2, tx_data1, tx_data2, count_code):
     if not (1 <= gain <= 0x7FFF and -256 <= offset <= 255):
         raise RuntimeError(f"AFC2 result out of range: gain={gain}, signed_offset={offset}, Kdacvco={float(kdac)}")
     return gain, offset & 0x1FF, offset, float(kdac)
+
+def drv_ceres_afc_manual_calibration(dev, timeout_ms=2000):
+    """Follow Ceres svn3550 drv_ceres.c register-write order on Proxima.
+
+    DSL: drv_ceres_afc_manual_calibration [timeout_ms]. The command parser
+    supplies its existing default; direct Python calls default to 2000 ms.
+    Only addresses/bit positions and the final CH MEM access are adapted.
+    CPU busy loops use 1 ms delays; finish polling retains a bounded timeout.
+    """
+    if not 1 <= timeout_ms <= 60000:
+        raise ValueError("timeout_ms must be 1..60000")
+    channel = dev.read_reg32(0x1028) & 0x7F
+    if channel not in range(2, 81, 2):
+        raise RuntimeError(f"Invalid AFC result channel: {channel}; expected even 2..80")
+    print(f"CERES MANUAL AFC START: {2400+channel} MHz, timeout={timeout_ms} ms/stage")
+
+    # Keep Ceres' cached fsm and its two separate writes, including the OR.
+    fsm = dev.read_reg32(0x3004)
+    fsm |= 1 << 8  # RG_RF_FSM_MANUAL
+    dev.write_reg32(0x3004, fsm)
+    fsm |= 2 << 4  # RG_RF_FSM(2), exactly as in Ceres
+    dev.write_reg32(0x3004, fsm)
+    time.sleep(0.010)
+
+    value = dev.read_reg32(0x3024)  # FSMCTL_5
+    value &= ~1
+    # DA_sx_afc_resetn = 0
+    dev.write_reg32(0x3024, value)
+    print(f"fsmctl_5 1: 0x{dev.read_reg32(0x3024):X}")
+    time.sleep(0.020)
+    value = dev.read_reg32(0x3024)
+    value |= 1
+    # DA_sx_afc_resetn = 1
+    dev.write_reg32(0x3024, value)
+    print(f"fsmctl_5 2: 0x{dev.read_reg32(0x3024):X}")
+    time.sleep(0.020)
+
+    afc_0 = dev.read_reg32(0x3030)
+    afc_0 |= 1 << 3  # DEBUG_AFC_START
+    dev.write_reg32(0x3030, afc_0)
+
+    afc_0 |= 1 << 1  # SPI_AFC_START
+    dev.write_reg32(0x3030, afc_0)
+    print(f"post spi afc1 start, rftop_sx4: 0x{dev.read_reg32(0x3090):X}")
+
+    _cal_poll(dev, 0x3090, 1 << 25, 1 << 25, timeout_ms, "manual AFC1 finish")
+    time.sleep(0.200)
+
+    time.sleep(0.001)  # Ceres: for (i = 0; i < 800; i++).
+    print(f"before spi afc2 start, rftop_sx4: 0x{dev.read_reg32(0x3090):X}")
+    fsm &= ~(0xF << 4)  # RG_RF_FSM_MASK
+    fsm |= 0xC << 4    # RG_RF_FSM(0xc)
+    dev.write_reg32(0x3004, fsm)
+    time.sleep(0.001)  # Ceres: for (i = 0; i < 1000; i++).
+
+    afc_0 = dev.read_reg32(0x3030)
+    afc_0 |= 1 << 0  # SPI_AFC2_START
+    dev.write_reg32(0x3030, afc_0)
+    time.sleep(0.001)  # Ceres: for (i = 0; i < 1000; i++).
+    _cal_poll(dev, 0x3090, 1 << 25, 1 << 25, timeout_ms, "manual AFC2 finish")
+
+    fsm &= ~(1 << 8)  # RG_RF_FSM_MANUAL
+    dev.write_reg32(0x3004, fsm)
+    status = dev.read_reg32(0x3090)
+    print(f"post spi afc2 started, rftop_sx4: 0x{status:X}")
+    vco_cap = (status >> 16) & 0x7F
+
+    # Preserve Ceres' result-read order: CTRL1, CTRL0, test data, count time.
+    n2 = dev.read_reg32(0x30A4) & 0x1FFFFFF
+    n1 = dev.read_reg32(0x30A0) & 0x1FFFFFF
+    tx = dev.read_reg32(0x3094)  # Proxima SX5 TX_DATA1/2
+    count_code = (dev.read_reg32(0x3088) >> 11) & 3
+    gain, offset, signed_offset, kdac = calculate_afc_parameters(
+        n1, n2, tx & 0x1FF, (tx >> 16) & 0x1FF, count_code)
+    print(f"calc kdacvco: 0x{gain:X}")
+    print(f"calc offset: {signed_offset}")
+    parameters = (offset << 15) | gain
+    dev.write_reg32(0x309C, parameters)  # RFTOP_SXKVCO, manualh/swen=0
+
+    afc_0 |= 1 << 2  # SW_SX_AFC_FINISH
+    dev.write_reg32(0x3030, afc_0)
+    afc_0 &= ~((1 << 0) | (1 << 1) | (1 << 3))
+    dev.write_reg32(0x3030, afc_0)
+
+    # write to memory: retain Proxima CH MEM packing and readback verification.
+    # [30:24]=vco_cap, [23:15]=signed 9-bit offset, [14:0]=gain.
+    addr = 0x3200 + (channel // 2) * 4
+    word = (vco_cap << 24) | parameters
+    dev.write_reg32(addr, word)
+    _cal_check(dev, addr, word, 0x7FFFFFFF)
+
+    afc_0 = dev.read_reg32(0x3030)
+    afc_0 &= ~(1 << 2)  # Ceres clears SW_SX_AFC_FINISH last.
+    dev.write_reg32(0x3030, afc_0)
+
+    if not hasattr(dev, 'calibration_results'):
+        dev.calibration_results = {}
+    dev.calibration_results[channel] = dict(
+        n1=n1, n2=n2, vco_cap=vco_cap, gain=gain,
+        offset=signed_offset, word=word)
+    print(f"CERES MANUAL AFC PASS: {2400+channel} MHz N1={n1} N2={n2} "
+          f"Kdacvco={kdac:.6f} offset={signed_offset} gain=0x{gain:04X} "
+          f"CH_MEM[0x{addr:04X}]=0x{word:08X}")
 
 
 def calibrate_afc(dev, channel, timeout_ms=1000):
@@ -992,23 +1104,23 @@ def load_commands(command_path) -> list:
             operation = fields[0].lower()
 
             try:
-                if operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc"):
-                    if operation == "clear_cal_mem":
+                if operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc", "drv_ceres_afc_manual_calibration"):
+                    if operation in ("clear_cal_mem"):
                         if len(fields) != 1:
-                            raise ValueError("clear_cal_mem takes no arguments")
+                            raise ValueError(f"{operation} takes no arguments")
                         args = ()
                     elif operation == "calibrate_afc":
                         if len(fields) not in (2, 3):
                             raise ValueError("calibrate_afc <channel offset 2,4,...,80> [timeout_ms]")
                         channel = _parse_integer(fields[1], "channel")
-                        timeout = _parse_integer(fields[2], "timeout_ms") if len(fields) == 3 else 1000
+                        timeout = _parse_integer(fields[2], "timeout_ms") if len(fields) == 3 else TIMEOUT_VAL
                         if channel not in range(2, 81, 2) or not 1 <= timeout <= 60000:
                             raise ValueError("channel must be even 2..80; timeout_ms must be 1..60000")
                         args = (channel, timeout)
                     else:
                         if len(fields) not in (1, 2):
-                            raise ValueError("calibrate_dcoc [timeout_ms]")
-                        timeout = _parse_integer(fields[1], "timeout_ms") if len(fields) == 2 else 1000
+                            raise ValueError(f"{operation} [timeout_ms]")
+                        timeout = _parse_integer(fields[1], "timeout_ms") if len(fields) == 2 else TIMEOUT_VAL
                         if not 1 <= timeout <= 60000:
                             raise ValueError("timeout_ms must be 1..60000")
                         args = (timeout,)
@@ -1106,7 +1218,7 @@ def load_commands(command_path) -> list:
                 ):
                     raise ValueError(
                         f"unknown operation {fields[0]!r}; "
-                        "expected r1-r4, w1-w4, check, setbits, delay, clear_cal_mem, calibrate_afc or calibrate_dcoc"
+                        "expected r1-r4, w1-w4, check, setbits, delay, clear_cal_mem, calibrate_afc, calibrate_dcoc or drv_ceres_afc_manual_calibration"
                     )
 
                 width = int(operation[1]) * 8
@@ -1158,9 +1270,11 @@ def execute_commands(dev, commands) -> None:
             milliseconds = command.arguments[0]
             print(f"DELAY   {milliseconds} ms")
             time.sleep(milliseconds / 1000.0)
-        elif command.operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc"):
+        elif command.operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc", "drv_ceres_afc_manual_calibration"):
             try:
-                {"clear_cal_mem": clear_cal_mem, "calibrate_afc": calibrate_afc,
+                {"clear_cal_mem": clear_cal_mem, 
+                 "calibrate_afc": calibrate_afc,
+                 "drv_ceres_afc_manual_calibration": drv_ceres_afc_manual_calibration,
                  "calibrate_dcoc": calibrate_dcoc}[command.operation](dev, *command.arguments)
             except RuntimeError:
                 _cal_failure_snapshot(dev, f"line={command.line_number} command={command.operation} args={command.arguments}")
