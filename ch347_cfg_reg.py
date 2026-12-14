@@ -594,6 +594,101 @@ def calculate_afc_parameters(n1, n2, tx_data1, tx_data2, count_code):
         raise RuntimeError(f"AFC2 result out of range: gain={gain}, signed_offset={offset}, Kdacvco={float(kdac)}")
     return gain, offset & 0x1FF, offset, float(kdac)
 
+def drv_ceres_dc_calibration(dev, timeout_ms=TIMEOUT_VAL):
+    """Port svn3483 drv_ceres_dc_calibration to Proxima by field meaning.
+
+    DSL: drv_ceres_dc_calibration [timeout_ms] (per polling stage).
+    Proxima has no Ceres CALI_MODE/automatic RXDCOC sequencer. Implement
+    its AFC -> release DCOC reset -> wait DCOC -> select results sequence
+    with Proxima's manual PLLAFC/RXDCOC states (RF guide v11, section 4.1).
+    Keep the source's writable field values, not its register addresses or
+    full words. Proxima-only fields and RO status are not source settings.
+    """
+    if not 1 <= timeout_ms <= 60000:
+        raise ValueError("timeout_ms must be 1..60000")
+    print(f"CERES DC START: Proxima field mapping, timeout={timeout_ms} ms/stage")
+    try:
+        # Ceres COMM_1=0x00128034 -> SAR + TX clock + FSM on Proxima.
+        _cal_set(dev, 0x3070, 9, 8, 2)   # source [20:19]: SAR ref ibit
+        _cal_set(dev, 0x3070, 6, 4, 2)   # source [18:16]: SAR ref vbit
+        _cal_set(dev, 0x3070, 2, 2, 1)   # source [15]: SAR refbuf enable
+        _cal_set(dev, 0x3070, 0, 0, 0)   # source [14]: SAR enable
+        _cal_set(dev, 0x3094, 31, 31, 0) # source [6]: TX data clock edge
+        _cal_set(dev, 0x3004, 21, 21, 1) # source [5]: DSLEEP -> PLLIDLE
+        _cal_set(dev, 0x3004, 8, 4, 0x14)
+        # Ceres COMM_1=0x00128024: release manual FSM.
+        _cal_set(dev, 0x3004, 8, 8, 0)
+
+        # Ceres AFC_0=0x06400010: start/reset counts=6/4, normal divider
+        # and BB channel control, all direct AFC triggers initially clear.
+        # CALI_MODE[5:3]=2 has NO Proxima field; never copy it to [10:4].
+        _cal_set(dev, 0x3030, 23, 16, 0x64)
+        _cal_set(dev, 0x3030, 13, 11, 0) # lockh_en4afc/div_manual/hop_en
+        _cal_set(dev, 0x3030, 10, 4, 0)  # source SW_FREQ_HOP=0; keep AON channel
+        _cal_set(dev, 0x3030, 3, 0, 0)
+        # Proxima adaptation: actually run AFC, rather than cap-fast bypass.
+        _cal_set(dev, 0x3030, 14, 14, 0)
+
+        # Ceres COMM_0=0x55550001. Reset moved from bit0 to bit1;
+        # swap_iq_adc moved to COMM_1[20]. Preserve reset_afc_cali[0].
+        _cal_set(dev, 0x3000, 31, 16, 0x5555)
+        _cal_set(dev, 0x3000, 3, 2, 0)
+        _cal_set(dev, 0x3004, 20, 20, 0)
+        _cal_set(dev, 0x3000, 1, 1, 1)
+
+        # Ceres RXFLT1=0x0100F062 splits across Proxima RXFLT1/RXFLT2.
+        # Source 0x01000000 is RO DCCAL_STATE, not an I/Q offset setting.
+        _cal_set(dev, 0x3064, 7, 4, 0xF) # gains 1/2 = 3/3
+        _cal_set(dev, 0x3068, 21, 19, 0) # HP mode unchanged in position
+        _cal_set(dev, 0x3068, 15, 12, 0) # source [11:8]: swap/inv/clk/mode
+        _cal_set(dev, 0x3068, 7, 0, 0x62) # sw=0, hw_en=1, ibit=4, CBPF=1
+        # Preserve Proxima-only logic_pwr_sel[9] and dccal_clk_sw[8].
+        # RF guide requires IF=2 for this source hw_cal_mode=0/CBPF=1.
+        _cal_set(dev, 0x3060, 7, 6, 2)
+        _cal_poll(dev, 0x3068, 0, 1 << 18, timeout_ms, "CERES DC reset/done-clear")
+        print("Rx DCCAL Done")
+
+        # Ceres AFC_0=0x06400011 starts the automatic AFC + RXDCOC flow.
+        # Proxima instead uses RESET_AFC -> PLLAFC, with DEBUG_AFC_START=0.
+        # Keep RX DCOC reset asserted until a fresh AFC completion.
+        _cal_set(dev, 0x3004, 8, 4, 0x1B)
+        _cal_poll(dev, 0x3090, 0, 1 << 25, timeout_ms, "CERES DC AFC reset/done-clear")
+        _cal_set(dev, 0x3004, 8, 4, 0x12)
+        # Ceres SX2[23] -> Proxima SX4[25].
+        _cal_poll(dev, 0x3090, 1 << 25, 1 << 25, timeout_ms, "CERES DC AFC finish")
+
+        # Explicitly replace the missing automatic transition to RXDCOC.
+        _cal_set(dev, 0x3004, 8, 4, 0x14)
+        _cal_set(dev, 0x3004, 8, 4, 0x17)
+        # Ceres COMM_0=0x55550000: deassert reset to start DCOC.
+        _cal_set(dev, 0x3000, 1, 1, 0)
+        # Ceres RXFLT1[18] -> Proxima RXFLT2[18].
+        _cal_poll(dev, 0x3068, 1 << 18, 1 << 18, timeout_ms, "CERES DC DCOC finish")
+        _cal_set(dev, 0x3068, 7, 7, 1) # source RXFLT1 |= RXFLT_DCOC_SW_VALUE
+
+        # Ceres AFC_0=0x06400000 ends automatic calibration. Proxima
+        # ends manual RXDCOC explicitly, retaining the 6/4 count settings.
+        _cal_set(dev, 0x3030, 3, 0, 0)
+        _cal_set(dev, 0x3004, 8, 4, 0x14)
+        _cal_set(dev, 0x3004, 8, 8, 0)
+        # Hardware stores all 16 gain combinations; do not synthesize values.
+        for index in range(16):
+            word = dev.read_reg32(0x3100 + index * 4) & 0xFFFF
+            print(f"CERES DC MEM[{index}] I=0x{word >> 8:02X} Q=0x{word & 255:02X}")
+    except Exception:
+        # Direct Python callers need cleanup too. Try each operation even
+        # if another fails; preserve the original failure and never print PASS.
+        for addr, high, low, value in ((0x3004, 8, 4, 0x14),
+                                       (0x3030, 3, 0, 0),
+                                       (0x3000, 1, 1, 0)):
+            try:
+                dev.set_bits(addr, high, low, value)
+            except Exception as cleanup_error:
+                print(f"CERES DC cleanup failed at 0x{addr:04X}: {cleanup_error}")
+        raise
+    print("CERES DC PASS: AFC and RX DCOC finished; hardware results selected")
+
+
 def drv_ceres_afc_manual_calibration(dev, timeout_ms=2000):
     """Follow Ceres svn3550 drv_ceres.c register-write order on Proxima.
 
@@ -1104,7 +1199,7 @@ def load_commands(command_path) -> list:
             operation = fields[0].lower()
 
             try:
-                if operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc", "drv_ceres_afc_manual_calibration"):
+                if operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc", "drv_ceres_afc_manual_calibration", "drv_ceres_dc_calibration"):
                     if operation in ("clear_cal_mem"):
                         if len(fields) != 1:
                             raise ValueError(f"{operation} takes no arguments")
@@ -1218,7 +1313,7 @@ def load_commands(command_path) -> list:
                 ):
                     raise ValueError(
                         f"unknown operation {fields[0]!r}; "
-                        "expected r1-r4, w1-w4, check, setbits, delay, clear_cal_mem, calibrate_afc, calibrate_dcoc or drv_ceres_afc_manual_calibration"
+                        "expected r1-r4, w1-w4, check, setbits, delay, clear_cal_mem, calibrate_afc, calibrate_dcoc, drv_ceres_afc_manual_calibration or drv_ceres_dc_calibration"
                     )
 
                 width = int(operation[1]) * 8
@@ -1270,11 +1365,12 @@ def execute_commands(dev, commands) -> None:
             milliseconds = command.arguments[0]
             print(f"DELAY   {milliseconds} ms")
             time.sleep(milliseconds / 1000.0)
-        elif command.operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc", "drv_ceres_afc_manual_calibration"):
+        elif command.operation in ("clear_cal_mem", "calibrate_afc", "calibrate_dcoc", "drv_ceres_afc_manual_calibration", "drv_ceres_dc_calibration"):
             try:
                 {"clear_cal_mem": clear_cal_mem, 
                  "calibrate_afc": calibrate_afc,
                  "drv_ceres_afc_manual_calibration": drv_ceres_afc_manual_calibration,
+                 "drv_ceres_dc_calibration": drv_ceres_dc_calibration,
                  "calibrate_dcoc": calibrate_dcoc}[command.operation](dev, *command.arguments)
             except RuntimeError:
                 _cal_failure_snapshot(dev, f"line={command.line_number} command={command.operation} args={command.arguments}")
