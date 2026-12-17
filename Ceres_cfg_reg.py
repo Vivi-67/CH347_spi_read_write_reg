@@ -10,6 +10,12 @@
  Rx packets:
     python Ceres_cfg_reg.py --mode 1 --len 19 --pkt_type 0x55 --chan 40 --out_rx_result_time 1000
 
+ Loopback (先启动RX端，再启动TX端):
+    Loopback Rx:
+        python Ceres_cfg_reg.py --loopback --mode 1 --len 19 --chan 50
+    Loopback Tx:
+        python Ceres_cfg_reg.py --loopback --mode 0 --len 19 --pkt_type 0x55 --chan 50 --loop_cnt 10
+
  Read/Write reg:
     python Ceres_cfg_reg.py read 0x4004
     python Ceres_cfg_reg.py write 0x4004 0x11223344
@@ -20,7 +26,7 @@ SDK 的 hal_spi.c 是三线 SDIO：MISO 接 SDIO，MOSI 必须经适当的隔离
 MISO、SDIO 三者直接短接：CH347SPI_WriteRead 在读阶段仍驱动 MOSI；
 dummy FF 不代表高阻。四线板则分别连接 MOSI 和 MISO。
 
-时序依据 MCU_SOP8_ctrl_Ceres_OK.dsl：Mode 0，MSB first，CS 低有效；
+SPI时序：Mode 0，MSB first，CS 低有效；
 """
 
 import argparse
@@ -171,7 +177,7 @@ class Ceres:
         self.verbose = verbose
         self.static_length = 0
         self.rx_partial = bytearray()
-        self.rx_count = 0  # CRC正确并成功读取的包数，包含长度/内容不匹配的包
+        self.rx_count = 0  # 成功读取的包数；loopback还读取CRC错误包供打印/转发
         self.rx_fifo_recoveries = 0
         self.rx_fifo_fault_streak = 0
         self.last_bank = None          # 每次进程首次访问必选bank，避免依赖芯片旧状态
@@ -231,7 +237,6 @@ class Ceres:
         self.write_reg(AON_CTRL, 0)
         self.delay_ms(5)
         # SOFT_RESETN|BYPASS|TXFIFO_LIMIT(30)|RSTB_DBB_REG|XTAL_UP|DBB_UP
-        #self.write_reg(AON_CTRL, (1 << 16) | (1 << 17) | (30 << 10) | 0x13)
         self.write_reg(AON_CTRL, (1 << 16) | (1 << 17) | (20 << 10) | 0x13
                     | ((1 << 8) if mode == 1 else 0))
         self.wait_bits(AON_CTRL, 1 << 26, "XTAL_READY")
@@ -314,10 +319,10 @@ class Ceres:
         self.command(CERES_CMD_CLR_CE)
         self.command(CERES_CMD_FLUSH_TX_FIFO)
 
-    def drv_ceres_packet_handler(self, payload=None):
+    def drv_ceres_packet_handler(self, payload=None, *, read_crc_errors=False):
         """同步实现TX_CONT/W4_TXEND；无payload时处理一次RX状态。"""
         if payload is None:
-            return self.receive_packet()
+            return self.receive_packet(read_crc_errors=read_crc_errors)
         deadline = time.monotonic() + self.timeout
         try:
             #self.command(CERES_CMD_CLR_CE)
@@ -397,16 +402,19 @@ class Ceres:
         self.write_reg(AON_IRQ_STATUS, pending)
         self.command(CERES_CMD_SET_CE)
 
-    def receive_packet(self):
+    def receive_packet(self, *, read_crc_errors=False):
         """drv_ceres_state_rx_handler(): 返回(crc_ok, payload)或None。"""
         status = self.irq_status()
         if status & PACKET_END:
             try:
                 crc_ok = bool(status & CRC_OK) and not bool(status & CRC_ERROR)
-                if not crc_ok:
+                if not crc_ok and not read_crc_errors:
                     return False, b''
                 # SDK: RD_RX_LENGTH + rx_header_len；固定包长时后者为static_length。
-                size = self.read_data(CERES_CMD_RD_RX_LENGTH, 1)[0] + self.static_length
+                # CRC错误时长度寄存器也不可信；按配置固定长度读取诊断数据，
+                # 避免损坏的长度触发异常而提前终止loopback统计。
+                size = (self.read_data(CERES_CMD_RD_RX_LENGTH, 1)[0] + self.static_length
+                        if crc_ok else self.static_length)
                 # 与预期长度不一致仍读取/打印，由RxStats归类为mismatch。
                 # 只拒绝超出SDK单包范围或小于已读取量的异常硬件长度。
                 if size > 255 or len(self.rx_partial) > size:
@@ -414,8 +422,11 @@ class Ceres:
                 self.rx_partial.extend(self.read_data(CERES_CMD_RD_PAYLOAD, size - len(self.rx_partial)))
                 self.rx_count += 1
                 print(f"rx cnt:{self.rx_count}, data: {self.rx_partial.hex(' ').upper()}", flush=True)
-                self.rx_fifo_fault_streak = 0
-                return True, bytes(self.rx_partial)
+                if crc_ok:
+                    self.rx_fifo_fault_streak = 0
+                else:
+                    print('CRC err!!!', flush=True)
+                return crc_ok, bytes(self.rx_partial)
             finally:
                 self.rearm_rx()
         if status & RXFIFO_ALMOST_FULL:
@@ -455,6 +466,80 @@ class Ceres:
             active_error = sys.exc_info()[0] is not None
             try:
                 self.command(CERES_CMD_CLR_CE)
+                self.command(CERES_CMD_FLUSH_RX_FIFO)
+            except (OSError, RuntimeError):
+                if not active_error:
+                    raise
+
+    def loopback_send(self, payload, rx_length):
+        """CE拉低后切TX，发送完成立即恢复固定包长和RX方向。"""
+        self.stop_packet_tx()
+        self.command(CERES_CMD_FLUSH_RX_FIFO)
+        self.rx_partial.clear()
+        self.update_reg(AON_CTRL, 1 << 8)  # AON_CTRL_PRIM_RX=0
+        if self.static_length != len(payload):
+            self.drv_ceres_set_static_length(len(payload))
+        self.write_reg(AON_IRQ_STATUS, self.irq_status())
+        self.drv_ceres_packet_handler(payload)
+        if self.static_length != rx_length:
+            self.drv_ceres_set_static_length(rx_length)
+        self.update_reg(AON_CTRL, set_bits=1 << 8)
+        self.rearm_rx()
+
+    def loopback(self, mode, length, kind, count=65535, interval_ms=20, report_ms=1000,
+                 rx_timeout_ms=1000):
+        """有限TX重复原始包；无限TX转发回包；RX仅转发CRC正确包。"""
+        original = self.ceres_tx_packet_init(length, kind) if mode == 0 else None
+        stats = LoopbackStats(original)
+        unlimited = count == 65535
+        sent = 0
+        deadline = 0.0
+
+        def send(payload):
+            nonlocal sent, deadline
+            self.loopback_send(payload, length)
+            sent += 1
+            deadline = time.monotonic() + rx_timeout_ms / 1000
+            # 先切回RX再打印，减少串口/终端输出导致丢失快速回包的风险。
+            print(f"loopback tx cnt:{sent}, data: {payload.hex(' ').upper()}", flush=True)
+
+        try:
+            self.update_reg(AON_CTRL, set_bits=1 << 8)
+            self.drv_ceres_start_rx()
+            if mode == 0:
+                send(original)
+            next_report = time.monotonic() + report_ms / 1000
+            while True:
+                # 每次TX只结算一次结果。超时后下一次发送会清理旧FIFO/IRQ，
+                # 最后一轮同样受超时限制，保证无回包也能完成指定次数。
+                timed_out = mode == 0 and time.monotonic() >= deadline
+                packet = None if timed_out else self.drv_ceres_packet_handler(read_crc_errors=True)
+                if timed_out:
+                    stats.record_timeout()
+                    print(f'loopback rx timeout: tx cnt={sent}, wait={rx_timeout_ms:g} ms', flush=True)
+                if packet is not None:
+                    crc_ok, payload = packet
+                    stats.record(crc_ok, payload)
+                if timed_out or packet is not None:
+                    stats.report()
+                    # 最后一包仍接收并统计回包，收到后不再发送。
+                    if mode == 0 and not unlimited and sent >= count:
+                        break
+                    if mode == 0 or packet[0]:
+                        time.sleep(interval_ms / 1000)
+                        # 无限转发模式丢包后用原始包重新发起，避免回传链永久中断。
+                        send(original if mode == 0 and (not unlimited or timed_out) else packet[1])
+                now = time.monotonic()
+                if now >= next_report:
+                    stats.report()
+                    next_report = now + report_ms / 1000
+                if packet is None:
+                    time.sleep(0.0001)
+        finally:
+            active_error = sys.exc_info()[0] is not None
+            stats.report()
+            try:
+                self.stop_packet_tx()
                 self.command(CERES_CMD_FLUSH_RX_FIFO)
             except (OSError, RuntimeError):
                 if not active_error:
@@ -529,7 +614,7 @@ class RxStats:
         self.total += 1
         if not crc_ok:
             self.crc_error += 1
-        elif payload == self.expected:
+        elif self.expected is None or payload == self.expected:
             self.ok += 1
         else:
             self.mismatch += 1
@@ -541,7 +626,25 @@ class RxStats:
               f'mismatch={self.mismatch}, byte_errors={self.byte_errors}, bit_errors={self.bit_errors}', flush=True)
 
 
+class LoopbackStats(RxStats):
+    """TX的total为已结算轮数，四种结果互斥；RX只统计收到的包。"""
+    def __init__(self, expected):
+        super().__init__(expected)
+        self.no_rx = 0
+
+    def record_timeout(self):
+        self.total += 1
+        self.no_rx += 1
+
+    def report(self):
+        print(f'Loopback累计: total={self.total}, ok={self.ok}, crc_error={self.crc_error}, '
+              f'mismatch={self.mismatch}, no_rx={self.no_rx}, '
+              f'byte_errors={self.byte_errors}, bit_errors={self.bit_errors}', flush=True)
+
+
 def parse_args(argv=None):
+    print(f"argv = {argv}")
+    print(f"sys.arg = {sys.argv}")
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     parser.add_argument("--dev-index", "--dev_index", type=number_in_range(0, 0xFFFFFFFF), default=0)
@@ -552,8 +655,11 @@ def parse_args(argv=None):
     parser.add_argument('--tx_test_mode', type=number_in_range(0, 1), default=1, help='0=单音，1=数据包(默认)')
     parser.add_argument('--chan', '--tx_chan', type=number_in_range(0, 80), default=40, help='频率=2400+chan MHz')
     parser.add_argument('--len', '--tx_len', type=number_in_range(0, 255), default=20, help='TX 0..255，RX 1..63字节')
-    parser.add_argument('--pkt_type', '--tx_pkt_type', type=packet_type, default='0xff')
+    parser.add_argument('--pkt_type', '--tx_pkt_type', type=packet_type, default='0x55')
     parser.add_argument('--tx_cnt', type=number_in_range(1, 65535), default=65535, help='1..65534；65535=持续发送，Ctrl+C停止')
+    parser.add_argument('--loopback', action='store_true', help='loopback回传测试；--mode 0: Tx发起，1: Rx回传')
+    parser.add_argument('--loop_cnt', type=number_in_range(1, 65535), default=65535, help='loopback TX发送次数(包含首包)；省略或0xffff为无限转发；RX忽略')
+    parser.add_argument('--loop_timeout', type=float, default=1000, help='loopback TX每轮等待回包的超时毫秒数，默认1000；超时计no_rx并继续；RX忽略')
     parser.add_argument('--tx_interval', type=float, default=20, help='两包之间sleep毫秒，默认20')
     parser.add_argument('--out_rx_result_time', type=float, default=1000, help='RX累计结果上报周期，毫秒')
     sub = parser.add_subparsers(dest="command")
@@ -565,7 +671,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.command and any(token.split('=')[0] in (
             '--mode', '--tx_test_mode', '--chan', '--tx_chan', '--len', '--tx_len',
-            '--pkt_type', '--tx_pkt_type', '--tx_cnt', '--tx_interval', '--out_rx_result_time')
+            '--pkt_type', '--tx_pkt_type', '--tx_cnt', '--tx_interval', '--out_rx_result_time',
+            '--loopback', '--loop_cnt', '--loop_timeout')
             for token in argv):
         parser.error('read/write独立访问寄存器，不能与收发测试参数混用')
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -574,7 +681,16 @@ def parse_args(argv=None):
         parser.error('--tx_interval必须是有限非负毫秒数')
     if not math.isfinite(args.out_rx_result_time) or args.out_rx_result_time <= 0:
         parser.error('--out_rx_result_time必须是有限正毫秒数')
-    if args.command is None and args.mode == 1:
+    if not math.isfinite(args.loop_timeout) or args.loop_timeout <= 0:
+        parser.error('--loop_timeout必须是有限正毫秒数')
+    if not args.loopback and any(token.split('=')[0] in ('--loop_cnt', '--loop_timeout') for token in argv):
+        parser.error('--loop_cnt和--loop_timeout只能与--loopback一起使用')
+    if args.loopback:
+        if args.tx_test_mode != 1:
+            parser.error('--loopback仅支持数据包模式，不能与单音混用')
+        if not 1 <= args.len <= 63:
+            parser.error('--loopback --len必须在1..63之间，与RX固定包长范围一致')
+    if args.command is None and args.mode == 1 and not args.loopback:
         if not 1 <= args.len <= 63:
             parser.error('RX --len必须在1..63之间')
         if args.pkt_type == 'random':
@@ -603,7 +719,10 @@ def main(argv=None):
                 ceres.ceres_nordic_24g_mode_setup()
                 ceres.drv_ceres_set_static_length(args.len)
                 print(f"{'RX' if args.mode else 'TX'}: {2400 + args.chan} MHz, 1M, len={args.len}, pkt_type={args.pkt_type}")
-                if args.mode:
+                if args.loopback:
+                    ceres.loopback(args.mode, args.len, args.pkt_type, args.loop_cnt,
+                                   args.tx_interval, args.out_rx_result_time, args.loop_timeout)
+                elif args.mode:
                     ceres.receive_packets(make_payload(args.len, args.pkt_type), args.out_rx_result_time)
                 else:
                     ceres.transmit_packets(args.len, args.pkt_type, args.tx_cnt, args.tx_interval)
@@ -612,7 +731,7 @@ def main(argv=None):
         print(f"错误: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("操作被中断", file=sys.stderr)
+        print("Ctrl+C 停止", file=sys.stderr)
         return 130
     finally:
         if spi is not None:
