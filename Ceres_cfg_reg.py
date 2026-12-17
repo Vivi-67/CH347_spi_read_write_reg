@@ -10,15 +10,30 @@
  Rx packets:
     python Ceres_cfg_reg.py --mode 1 --len 19 --pkt_type 0x55 --chan 40 --out_rx_result_time 1000
 
+ Select CH347 (设备选择参数放在read/write之前):
+    python Ceres_cfg_reg.py --list-devices
+    python Ceres_cfg_reg.py --dev-serial "模块序列号" read 0x4004
+    python Ceres_cfg_reg.py --dev-serial "模块序列号" --loopback --mode 1 --len 19 --chan 50
+    未指定设备选择参数时仍使用dev_index=0；序列号按大小写精确匹配。
+
  Loopback (先启动RX端，再启动TX端):
-    Loopback Rx:
-        python Ceres_cfg_reg.py --loopback --mode 1 --len 19 --chan 50
-    Loopback Tx:
-        python Ceres_cfg_reg.py --loopback --mode 0 --len 19 --pkt_type 0x55 --chan 50 --loop_cnt 10
+    两台电脑上进行Loopback TRx测试，无需指定--dev-serial的情况：
+        Loopback Rx:
+            python Ceres_cfg_reg.py --loopback --mode 1 --len 19 --chan 50
+        Loopback Tx:
+            python Ceres_cfg_reg.py --loopback --mode 0 --len 19 --pkt_type 0x55 --chan 50 --loop_cnt 10
+  
+    一台电脑上进行Loopback TRx测试，需要指定--dev-serial的情况：
+        Loopback Rx:
+            python Ceres_cfg_reg.py --dev-serial "模块序列号" --loopback --mode 1 --len 19 --chan 50
+        Loopback Tx:
+            python Ceres_cfg_reg.py --dev-serial "模块序列号" --loopback --mode 0 --len 19 --pkt_type 0x55 --chan 50 --loop_cnt 10
 
  Read/Write reg:
     python Ceres_cfg_reg.py read 0x4004
     python Ceres_cfg_reg.py write 0x4004 0x11223344
+
+
 
 接线：CS0 -> Ceres CS，SCK -> CLK，共地，Ceres 需独立正常供电。
 SDK 的 hal_spi.c 是三线 SDIO：MISO 接 SDIO，MOSI 必须经适当的隔离/
@@ -63,16 +78,89 @@ class SPI_CONFIG(ctypes.Structure):
     ]
 
 
+# WCH Windows示例的DEVICE_MAX_NUMBER=16，序列号缓冲区为64字节。
+CH347_DEVICE_COUNT = 16
+CH347_SERIAL_SIZE = 64
+
+
+def load_ch347_dll(dll_path=None):
+    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise RuntimeError("CH347DLLA64.DLL 需要 64 位 Windows Python")
+    dll_path = Path(dll_path or Path(__file__).with_name("CH347DLLA64.DLL"))
+    return ctypes.WinDLL(str(dll_path.resolve()))
+
+
+def bind_ch347_serial_api(dll):
+    # 延迟绑定：旧DLL不含序列号接口时，原有按索引操作仍可使用。
+    try:
+        get_serial = dll.CH347GetSerialNumber
+    except AttributeError as exc:
+        raise RuntimeError("当前DLL不支持CH347GetSerialNumber，请更新DLL或使用--dev-index") from exc
+    dll.CH347OpenDevice.argtypes = [U32]
+    dll.CH347OpenDevice.restype = ctypes.c_void_p
+    dll.CH347CloseDevice.argtypes = [U32]
+    dll.CH347CloseDevice.restype = ctypes.c_int32
+    get_serial.argtypes = [U32, ctypes.POINTER(U8)]
+    get_serial.restype = ctypes.c_int32
+
+
+def ch347_handle_valid(handle):
+    return handle not in (None, 0xFFFFFFFF, ctypes.c_void_p(-1).value)
+
+
+def read_ch347_serial(dll, index):
+    buffer = (U8 * CH347_SERIAL_SIZE)()
+    if not dll.CH347GetSerialNumber(index, buffer):
+        raise RuntimeError(f"CH347GetSerialNumber({index}) 失败")
+    raw = bytes(buffer)
+    if b'\0' not in raw:
+        raise RuntimeError(f"CH347索引{index}的序列号未正确结束")
+    try:
+        serial = raw.split(b'\0', 1)[0].decode('ascii')
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"CH347索引{index}的序列号不是有效ASCII字符串") from exc
+    if not serial or not serial.isprintable() or not serial.strip():
+        raise RuntimeError(f"CH347索引{index}的序列号为空或无效")
+    return serial
+
+
+def enumerate_ch347_devices(dll_path=None, *, dll=None):
+    """只打开/读取身份/关闭，不初始化SPI，也不访问Ceres寄存器。"""
+    dll = dll if dll is not None else load_ch347_dll(dll_path)
+    bind_ch347_serial_api(dll)
+    devices = []
+    for index in range(CH347_DEVICE_COUNT):
+        if not ch347_handle_valid(dll.CH347OpenDevice(index)):
+            continue  # 索引可能不连续，不能在首个打开失败处停止。
+        try:
+            try:
+                serial = read_ch347_serial(dll, index)
+                devices.append(dict(index=index, serial=serial, error=None))
+            except (OSError, RuntimeError) as exc:
+                devices.append(dict(index=index, serial=None, error=str(exc)))
+        finally:
+            dll.CH347CloseDevice(index)
+    return devices
+
+
+def find_ch347_index(devices, serial):
+    matches = [dev['index'] for dev in devices if dev['serial'] == serial]
+    if len(matches) > 1:
+        raise RuntimeError(f"CH347序列号{serial!r}重复，索引为{matches}；请用--dev-index明确选择")
+    if not matches:
+        raise RuntimeError(f"未找到序列号为{serial!r}的CH347；请运行--list-devices检查连接和序列号")
+    return matches[0]
+
+
 class CH347SPI:
     """对应 drv_ceres_spi_init()/hal_ceres_spi_write()/read_reg()。"""
 
-    def __init__(self, index=0, dll_path=None):
-        if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
-            raise RuntimeError("CH347DLLA64.DLL 需要 64 位 Windows Python")
-        self.index = index
+    def __init__(self, index=0, dll_path=None, *, serial=None):
         self.opened = False
-        dll_path = Path(dll_path or Path(__file__).with_name("CH347DLLA64.DLL"))
-        self.dll = ctypes.WinDLL(str(dll_path.resolve()))
+        self.dll = load_ch347_dll(dll_path)
+        if serial is not None:
+            index = find_ch347_index(enumerate_ch347_devices(dll=self.dll), serial)
+        self.index = index
         signatures = {
             "CH347OpenDevice": ([U32], ctypes.c_void_p),
             "CH347CloseDevice": ([U32], ctypes.c_int32),
@@ -85,9 +173,21 @@ class CH347SPI:
             fn = getattr(self.dll, name)
             fn.argtypes, fn.restype = args, result
         handle = self.dll.CH347OpenDevice(index)
-        if handle in (None, 0xFFFFFFFF, ctypes.c_void_p(-1).value):
+        if not ch347_handle_valid(handle):
             raise RuntimeError(f"CH347OpenDevice({index}) 失败")
         self.opened = True
+        if serial is not None:
+            try:
+                # 枚举后重新打开时再次核对，避免插拔导致索引变化后操作错误模块。
+                actual = read_ch347_serial(self.dll, index)
+                if actual != serial:
+                    raise RuntimeError(f"CH347索引{index}的序列号已变化：{actual!r}；请重新运行")
+                print(f"CH347: serial={actual}, dev_index={index}")
+            except BaseException:
+                # 身份尚未确认时只关闭句柄，不改变设备的CS。
+                self.opened = False
+                self.dll.CH347CloseDevice(index)
+                raise
         try:
             if not self.dll.CH347SetTimeout(index, 1000, 1000):
                 raise RuntimeError("CH347SetTimeout 失败")
@@ -487,10 +587,10 @@ class Ceres:
         self.rearm_rx()
 
     def loopback(self, mode, length, kind, count=65535, interval_ms=20, report_ms=1000,
-                 rx_timeout_ms=1000):
+                 rx_timeout_ms=1000, *, serial=None):
         """有限TX重复原始包；无限TX转发回包；RX仅转发CRC正确包。"""
         original = self.ceres_tx_packet_init(length, kind) if mode == 0 else None
-        stats = LoopbackStats(original)
+        stats = LoopbackStats(original, mode=mode, serial=serial)
         unlimited = count == 65535
         sent = 0
         deadline = 0.0
@@ -628,26 +728,39 @@ class RxStats:
 
 class LoopbackStats(RxStats):
     """TX的total为已结算轮数，四种结果互斥；RX只统计收到的包。"""
-    def __init__(self, expected):
+    def __init__(self, expected, mode=0, serial=None):
         super().__init__(expected)
         self.no_rx = 0
+        self.label = f"Loopback累计[{'Tx' if mode == 0 else 'Rx'}]"
+        if serial is not None:
+            self.label += f"[{serial}]"
 
     def record_timeout(self):
         self.total += 1
         self.no_rx += 1
 
     def report(self):
-        print(f'Loopback累计: total={self.total}, ok={self.ok}, crc_error={self.crc_error}, '
+        print(f'{self.label}: total={self.total}, ok={self.ok}, crc_error={self.crc_error}, '
               f'mismatch={self.mismatch}, no_rx={self.no_rx}, '
               f'byte_errors={self.byte_errors}, bit_errors={self.bit_errors}', flush=True)
 
 
+def serial_argument(token):
+    if (not token or not token.strip() or not token.isascii()
+            or not token.isprintable() or len(token) >= CH347_SERIAL_SIZE):
+        raise argparse.ArgumentTypeError('序列号必须为1..63个可打印ASCII字符，不能全为空格')
+    return token
+
+
 def parse_args(argv=None):
-    print(f"argv = {argv}")
-    print(f"sys.arg = {sys.argv}")
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
-    parser.add_argument("--dev-index", "--dev_index", type=number_in_range(0, 0xFFFFFFFF), default=0)
+    device = parser.add_mutually_exclusive_group()
+    device.add_argument("--dev-index", "--dev_index", type=number_in_range(0, 0xFFFFFFFF), default=0)
+    device.add_argument('--dev-serial', '--dev_serial', type=serial_argument,
+                        help='按序列号精确选择CH347，区分大小写')
+    device.add_argument('--list-devices', '--list_devices', action='store_true',
+                        help='仅列出可打开的CH347索引及序列号，不初始化SPI')
     parser.add_argument("--dll", type=Path, help="CH347DLLA64.DLL路径")
     parser.add_argument("--timeout", type=float, default=2.0, help="每次状态轮询超时秒数，默认2")
     parser.add_argument('--verbose', action='store_true', help='打印每笔SPI帧/寄存器读写，会降低FIFO服务速度')
@@ -669,6 +782,13 @@ def parse_args(argv=None):
     write.add_argument("address", type=number_in_range(0, 0xFFFF))
     write.add_argument("value", type=number_in_range(0, 0xFFFFFFFF))
     args = parser.parse_args(argv)
+    if args.list_devices:
+        # 单独的身份查询命令，拒绝混用业务参数，避免误认为已执行收发。
+        allowed = {'--list-devices', '--list_devices', '--dll'}
+        if args.command or any(token.startswith('--') and token.split('=')[0] not in allowed
+                               for token in argv):
+            parser.error('--list-devices只能与--dll一起使用')
+        return args
     if args.command and any(token.split('=')[0] in (
             '--mode', '--tx_test_mode', '--chan', '--tx_chan', '--len', '--tx_len',
             '--pkt_type', '--tx_pkt_type', '--tx_cnt', '--tx_interval', '--out_rx_result_time',
@@ -702,7 +822,21 @@ def main(argv=None):
     args = parse_args(argv)
     spi = None
     try:
-        spi = CH347SPI(args.dev_index, args.dll)
+        if args.list_devices:
+            devices = enumerate_ch347_devices(args.dll)
+            if not devices:
+                print('未发现可打开的CH347设备（索引0..15）；请检查连接、驱动及设备是否被占用。')
+                return 0
+            for dev in devices:
+                if dev['error']:
+                    print(f"dev_index={dev['index']}, serial=<读取失败>: {dev['error']}")
+                else:
+                    print(f"dev_index={dev['index']}, serial={dev['serial']}")
+            return 1 if any(dev['error'] for dev in devices) else 0
+        if args.dev_serial is None:
+            spi = CH347SPI(args.dev_index, args.dll)
+        else:
+            spi = CH347SPI(args.dev_index, args.dll, serial=args.dev_serial)
         ceres = Ceres(spi, args.timeout, verbose=args.verbose or args.command is not None)
         if args.command == "read":
             ceres.read_reg(args.address)
@@ -720,8 +854,10 @@ def main(argv=None):
                 ceres.drv_ceres_set_static_length(args.len)
                 print(f"{'RX' if args.mode else 'TX'}: {2400 + args.chan} MHz, 1M, len={args.len}, pkt_type={args.pkt_type}")
                 if args.loopback:
+                    report_options = {} if args.dev_serial is None else {'serial': args.dev_serial}
                     ceres.loopback(args.mode, args.len, args.pkt_type, args.loop_cnt,
-                                   args.tx_interval, args.out_rx_result_time, args.loop_timeout)
+                                   args.tx_interval, args.out_rx_result_time, args.loop_timeout,
+                                   **report_options)
                 elif args.mode:
                     ceres.receive_packets(make_payload(args.len, args.pkt_type), args.out_rx_result_time)
                 else:
