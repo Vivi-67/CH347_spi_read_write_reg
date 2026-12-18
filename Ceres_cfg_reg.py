@@ -333,12 +333,12 @@ class Ceres:
         """drv_ceres_init(0, mode, CERES_24G_MODE, channel)。"""
         print("--- drv_ceres_aon_init() ---")
         self.select_bank(0)
-        self.write_reg(AON_CTRL, 1 << 16)
+        self.write_reg(AON_CTRL, (1 << 16) | (1 << 9))
         self.write_reg(AON_CTRL, 0)
         self.delay_ms(5)
         # SOFT_RESETN|BYPASS|TXFIFO_LIMIT(30)|RSTB_DBB_REG|XTAL_UP|DBB_UP
         self.write_reg(AON_CTRL, (1 << 16) | (1 << 17) | (20 << 10) | 0x13
-                    | ((1 << 8) if mode == 1 else 0))
+                    | ((1 << 8) if mode == 1 else 0) | (1 << 9))
         self.wait_bits(AON_CTRL, 1 << 26, "XTAL_READY")
         # XTAL_VAMP(0), BUF_DRV(4), DLY(1), FINE(0x10), COARSE(0xA),
         # VRTC(8), VDIG(3), VCORE(3), 两路LPMODE_B。
