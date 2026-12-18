@@ -35,6 +35,10 @@
 
 
 
+SPI线制：--spi_wire 3（默认，三线）或 --spi_wire 4（四线）。
+例如：python Ceres_cfg_reg.py --spi_wire 4 --loopback --mode 1 --len 19 --chan 40
+该参数只用于收发测试初始化；独立read/write不改变芯片当前线制。
+
 接线：CS0 -> Ceres CS，SCK -> CLK，共地，Ceres 需独立正常供电。
 SDK 的 hal_spi.c 是三线 SDIO：MISO 接 SDIO，MOSI 必须经适当的隔离/
 方向控制电路接 SDIO（例如经板级确认的串联限流电阻方案）。不要将 MOSI、
@@ -329,16 +333,20 @@ class Ceres:
                 raise TimeoutError(f"{label}超时: reg=0x{address:04X}, value=0x{value:08X}, mask=0x{mask:08X}")
             time.sleep(0.001)
 
-    def init(self, channel=80, mode=0, test_mode=0):
+    def init(self, channel=80, mode=0, test_mode=0, spi_wire=3):
         """drv_ceres_init(0, mode, CERES_24G_MODE, channel)。"""
+        if spi_wire not in (3, 4):
+            raise ValueError('spi_wire必须为3或4')
+        wire_bits = (1 << 9) if spi_wire == 4 else 0  # AON_CTRL_SPI_4WIRE_MODE
+        print(f"Ceres SPI: {spi_wire}-wires")
         print("--- drv_ceres_aon_init() ---")
         self.select_bank(0)
-        self.write_reg(AON_CTRL, (1 << 16) | (1 << 9))
-        self.write_reg(AON_CTRL, 0)
+        self.write_reg(AON_CTRL, (1 << 16) | wire_bits)
+        self.write_reg(AON_CTRL, wire_bits)
         self.delay_ms(5)
-        # SOFT_RESETN|BYPASS|TXFIFO_LIMIT(30)|RSTB_DBB_REG|XTAL_UP|DBB_UP
+        # SOFT_RESETN|BYPASS|TXFIFO_LIMIT(20)|RSTB_DBB_REG|XTAL_UP|DBB_UP
         self.write_reg(AON_CTRL, (1 << 16) | (1 << 17) | (20 << 10) | 0x13
-                    | ((1 << 8) if mode == 1 else 0) | (1 << 9))
+                    | ((1 << 8) if mode == 1 else 0) | wire_bits)
         self.wait_bits(AON_CTRL, 1 << 26, "XTAL_READY")
         # XTAL_VAMP(0), BUF_DRV(4), DLY(1), FINE(0x10), COARSE(0xA),
         # VRTC(8), VDIG(3), VCORE(3), 两路LPMODE_B。
@@ -763,6 +771,8 @@ def parse_args(argv=None):
                         help='仅列出可打开的CH347索引及序列号，不初始化SPI')
     parser.add_argument("--dll", type=Path, help="CH347DLLA64.DLL路径")
     parser.add_argument("--timeout", type=float, default=2.0, help="每次状态轮询超时秒数，默认2")
+    parser.add_argument('--spi_wire', '--spi-wire', type=int, choices=(3, 4), default=3,
+                        help='Ceres SPI线制：3=三线(默认)，4=四线；在初始化时配置AON_CTRL[9]')
     parser.add_argument('--verbose', action='store_true', help='打印每笔SPI帧/寄存器读写，会降低FIFO服务速度')
     parser.add_argument('--mode', type=number_in_range(0, 1), default=0, help='0=TX，1=RX')
     parser.add_argument('--tx_test_mode', type=number_in_range(0, 1), default=1, help='0=单音，1=数据包(默认)')
@@ -790,7 +800,7 @@ def parse_args(argv=None):
             parser.error('--list-devices只能与--dll一起使用')
         return args
     if args.command and any(token.split('=')[0] in (
-            '--mode', '--tx_test_mode', '--chan', '--tx_chan', '--len', '--tx_len',
+            '--spi_wire', '--spi-wire', '--mode', '--tx_test_mode', '--chan', '--tx_chan', '--len', '--tx_len',
             '--pkt_type', '--tx_pkt_type', '--tx_cnt', '--tx_interval', '--out_rx_result_time',
             '--loopback', '--loop_cnt', '--loop_timeout')
             for token in argv):
@@ -843,7 +853,7 @@ def main(argv=None):
         elif args.command == "write":
             ceres.write_reg(args.address, args.value)
         else:
-            ceres.init(args.chan, args.mode, args.tx_test_mode)
+            ceres.init(args.chan, args.mode, args.tx_test_mode, spi_wire=args.spi_wire)
             if args.mode == 0 and args.tx_test_mode == 0:
                 freq = 2400 + args.chan
                 ceres.start_single_tone(freq)
